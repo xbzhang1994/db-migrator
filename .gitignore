@@ -1,0 +1,82 @@
+# Maven
+target/
+/KDTS-CLI/
+pom.xml.tag
+pom.xml.releaseBackup
+pom.xml.versionsBackup
+pom.xml.next
+release.properties
+dependency-reduced-pom.xml
+buildNumber.properties
+.mvn/timing.properties
+.mvn/wrapper/maven-wrapper.jar
+
+# Eclipse
+.classpath
+.project
+.settings/
+bin/
+
+# IntelliJ IDEA
+.idea/
+*.iml
+*.iws
+*.ipr
+out/
+
+# VS Code
+.vscode/
+
+# NetBeans
+nbproject/private/
+build/
+nbbuild/
+dist/
+nbdist/
+.nb-gradle/
+
+# macOS
+.DS_Store
+
+# Windows
+Thumbs.db
+desktop.ini
+
+# Logs
+logs/
+*.log
+
+# H2 Database
+data/*.db
+data/*.mv.db
+data/*.trace.db
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
+*~
+
+# Application specific
+application-local.yml
+application-dev.yml
+
+# Claude Code 项目配置（个人本地工作方式，不共享）
+/.claude/
+/.task-contracts/
+/.codegraph/
+
+# Maven 本地配置
+settings-local.xml
+
+# 开发辅助脚本产生的临时文件
+fix_ddl_batch.txt
+app.log
+ARCHITECTURE.md
+ARCHITECTURE-OPTIMIZATION-REPORT.md
+ARCHITECTURE-PLAN.md
+CLAUDE.md
+clear_pg.sql
+fix_ddl.awk
+GITHUB-PUSH-GUIDE.md
+问题修复.md

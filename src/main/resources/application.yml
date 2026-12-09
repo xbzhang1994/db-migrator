@@ -1,0 +1,98 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: db-migrator
+
+  # H2 嵌入式数据库（存储元数据，作为主数据源）
+  datasource:
+    url: jdbc:h2:file:./data/sync-meta;AUTO_SERVER=TRUE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:schema.sql
+
+# 同步配置
+sync:
+  # MySQL 源数据库
+  source:
+    type: mysql  # 源数据库类型：mysql, postgresql, oracle
+    ignore-fulltext-indexes: false  # 仅 MySQL 源库生效，true 跳过 FULLTEXT 索引
+    url: jdbc:mysql://192.0.2.10:3306?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+    username: demo_mysql_user
+    password: Mysql_Demo_2f8c1a
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    # HikariCP 连接池配置
+    hikari:
+      maximum-pool-size: 250         # 最大连接数（会被动态调整覆盖）
+      minimum-idle: 20               # 最小空闲连接
+      connection-timeout: 60000      # 连接超时 60秒
+      idle-timeout: 600000           # 空闲超时 10分钟
+      max-lifetime: 1800000          # 最大生命周期 30分钟
+      keepalive-time: 60000          # 保活时间 1分钟
+      reserved-connections: 35       # 预留连接数（恢复到35）
+
+  # PostgreSQL 目标数据库（也适用于人大金仓等兼容数据库）
+  target:
+    type: postgresql  # 目标数据库类型：postgresql, oracle, kingbase
+    url: jdbc:postgresql://198.51.100.20:5432/postgres
+    username: demo_pg_user
+    password: Pg_Demo_9d3e7b
+    driver-class-name: org.postgresql.Driver
+    # HikariCP 连接池配置
+    hikari:
+      maximum-pool-size: 250         # 最大连接数（增大到250支持高并发）
+      minimum-idle: 20               # 最小空闲连接
+      connection-timeout: 60000      # 连接超时 60秒（从30秒增加）
+      idle-timeout: 600000           # 空闲超时 10分钟
+      max-lifetime: 1800000          # 最大生命周期 30分钟
+      keepalive-time: 60000          # 保活时间 1分钟（防止连接被服务器关闭）
+      reserved-connections: 10       # 预留连接数（恢复到10）
+
+  postgresql:
+    kdts-home: ${KDTS_HOME:./KDTS-CLI}
+
+  kingbase:
+    kdts-home: ${KDTS_HOME:./KDTS-CLI}
+
+  # 同步设置
+  settings:
+    batch-size: 1000              # 批量插入大小
+    fetch-size: 500               # 查询游标大小
+    check-batch-size: 100         # 数据核对批次大小
+    truncate-no-pk-tables: true   # 无主键表策略：true=每次TRUNCATE并全量重载，false=跳过
+
+  # 忽略配置
+  ignore:
+    databases:
+      - information_schema
+      - mysql
+      - performance_schema
+      - sys
+    tables:
+      - "%.temp_%"               # 支持通配符
+    table-data: []               # 仅同步表结构，例如 ["%.xxl_job_log"]
+
+  # 自动增量同步配置
+  auto-incremental:
+    enabled: false               # 是否启用自动增量同步（默认关闭）
+    interval-seconds: 300        # 增量同步间隔（秒），默认 5 分钟
+    initial-delay-seconds: 60    # 首次全量同步后延迟多久开始第一次增量同步（秒）
+    enable-data-check: true      # 是否在增量同步后执行数据检查
+
+logging:
+  level:
+    com.sync.mysql2pgsql: INFO
+    com.zaxxer.hikari: INFO      # HikariCP 日志
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss} [%thread] %-5level %logger{36} - %msg%n"

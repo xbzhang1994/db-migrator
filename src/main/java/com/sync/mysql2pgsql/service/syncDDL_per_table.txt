@@ -1,0 +1,42 @@
+    public List<TableMetadata> syncDDL() throws SQLException {
+        log.info("开始 DDL 同步...");
+        
+        List<TableMetadata> allTables = new ArrayList<>();
+        
+        // 获取所有数据库
+        List<String> databases = getAllDatabases();
+        log.info("发现 {} 个数据库", databases.size());
+        
+        for (String database : databases) {
+            log.info("处理数据库: {}", database);
+            
+            try {
+                // 创建 schema（使用独立连接）
+                try (Connection targetConn = targetDataSource.getConnection()) {
+                    createSchema(targetConn, database);
+                }
+                
+                // 获取数据库中的所有表
+                List<TableMetadata> tables = getTablesInDatabase(database);
+                log.info("数据库 {} 中有 {} 个表", database, tables.size());
+                
+                // 每个表使用独立的连接（让 HikariCP 管理连接复用和有效性）
+                for (TableMetadata table : tables) {
+                    try (Connection targetConn = targetDataSource.getConnection()) {
+                        createTable(targetConn, table);
+                        metadataRepository.saveTableMetadata(table);
+                        allTables.add(table);
+                    } catch (SQLException e) {
+                        log.error("跳过表 {}.{}: {}", database, table.getSourceTable(), e.getMessage());
+                        // 继续处理其他表
+                    }
+                }
+            } catch (Exception e) {
+                log.error("处理数据库 {} 失败: {}", database, e.getMessage());
+                // 继续处理下一个数据库
+            }
+        }
+        
+        log.info("DDL 同步完成，共同步 {} 个表", allTables.size());
+        return allTables;
+    }
