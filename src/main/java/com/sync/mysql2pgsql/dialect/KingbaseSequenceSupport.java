@@ -243,10 +243,12 @@ public final class KingbaseSequenceSupport {
         if (tables.isEmpty()) {
             return List.of();
         }
+        // 金仓 V009R003 的 int16 缺少 DISTINCT 所需的等值运算符，先转为文本再由 JDBC 读取整数。
         String sql = """
                 SELECT DISTINCT ns.nspname, tbl.relname, col.attname, seq_ns.nspname, seq.relname,
                        col.attidentity <> '', typ.typname = 'uint8',
-                       pg_catalog.pg_get_expr(def.adbin, def.adrelid), seq_options.seqincrement, seq_options.seqmin
+                       pg_catalog.pg_get_expr(def.adbin, def.adrelid),
+                       seq_options.seqincrement::text, seq_options.seqmin::text
                 FROM unnest(?::text[], ?::text[]) AS requested(schema_name, table_name)
                 JOIN pg_catalog.pg_namespace ns ON ns.nspname = requested.schema_name
                 JOIN pg_catalog.pg_class tbl ON tbl.relnamespace = ns.oid AND tbl.relname = requested.table_name

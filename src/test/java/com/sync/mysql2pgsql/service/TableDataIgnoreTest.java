@@ -83,6 +83,7 @@ class TableDataIgnoreTest {
         IncrementalSyncService incrementalSync = mock(IncrementalSyncService.class);
         when(incrementalSync.incrementalSync(anyList())).thenReturn(new IncrementalSyncService.IncrementalSyncResult(0, 0));
         DataCheckService dataCheck = mock(DataCheckService.class);
+        when(dataCheck.checkData(anyList(), any(), any())).thenReturn(new DataCheckService.DataCheckResult(0, 0));
         when(dataCheck.checkData(anyList())).thenReturn(new DataCheckService.DataCheckResult(0, 0));
         TaskScheduler scheduler = mock(TaskScheduler.class);
         AutoIncrementalConfig autoIncremental = new AutoIncrementalConfig();
@@ -105,7 +106,9 @@ class TableDataIgnoreTest {
         orchestrator.stopAutoIncremental();
 
         verify(incrementalSync, times(2)).incrementalSync(dataTables);
-        verify(dataCheck, times(3)).checkData(dataTables);
+        verify(converter, times(2)).validateExistingTables(target, dataTables);
+        verify(dataCheck, times(2)).checkData(eq(dataTables), any(), any());
+        verify(dataCheck).checkData(dataTables);
         verify(fullSync, times(3)).adjustSequences(dataTables);
         verify(sourceDialect).getTableMetadata(source, DATABASE, LOG_TABLE);
     }

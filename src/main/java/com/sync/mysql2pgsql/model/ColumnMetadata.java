@@ -12,11 +12,14 @@ import lombok.NoArgsConstructor;
 public class ColumnMetadata {
     private String columnName;
     private String dataType;
+    /** 源列完整类型声明，保留 JDBC TYPE_NAME 未包含的精度、标度和修饰符。 */
+    private String declaredType;
     private Integer columnSize;
     private Integer decimalDigits;
     private boolean nullable;
     private String columnDefault;
     private String comment;
+    private String collationName;
     private boolean isPrimaryKey;
     private boolean isAutoIncrement;
 

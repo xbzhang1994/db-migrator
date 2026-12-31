@@ -197,6 +197,14 @@ public interface SourceDatabaseDialect {
     String buildCheckQuerySql(TableMetadata table);
 
     /**
+     * 单列整型主键核对能否在可重复读事务内使用 buildKeysetQuerySql 分页。
+     * 默认仍使用流式核对。
+     */
+    default boolean supportsKeysetCheck() {
+        return false;
+    }
+
+    /**
      * 配置数据核对的 Statement
      * 设置流式读取，避免内存溢出
      *

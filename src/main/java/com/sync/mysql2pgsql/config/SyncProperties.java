@@ -32,23 +32,29 @@ public class SyncProperties {
         return "mysql".equalsIgnoreCase(source.getType()) && source.isIgnoreFulltextIndexes();
     }
 
-    /**
-     * 生成 MySQL 源的 JDBC URL，统一添加必要的参数
-     * - tinyInt1isBit=false: 防止 TINYINT(1) 被当作布尔类型，导致数值丢失
-     * - yearIsDateType=false: 防止 YEAR 类型被转换
-     */
+    /** 源连接池和 KDTS 必须以相同方式读取 TINYINT(1)，避免整数状态被折叠为布尔值。 */
     public String sourceJdbcUrl() {
+        boolean postgresql = usesPostgreSqlKdts();
+        boolean kingbase = "mysql".equalsIgnoreCase(source.getType()) && "kingbase".equalsIgnoreCase(target.getType());
+        if (!postgresql && !kingbase) {
+            return source.getUrl();
+        }
         String[] url = source.getUrl().split("\\?", 2);
         StringJoiner options = new StringJoiner("&", url[0] + "?", "");
         if (url.length == 2) {
             for (String option : url[1].split("&")) {
                 String name = option.split("=", 2)[0];
-                if (!name.isEmpty() && !"tinyInt1isBit".equalsIgnoreCase(name) && !"yearIsDateType".equalsIgnoreCase(name)) {
+                if (!name.isEmpty() && !"tinyInt1isBit".equalsIgnoreCase(name)
+                        && !(postgresql && "yearIsDateType".equalsIgnoreCase(name))) {
                     options.add(option);
                 }
             }
         }
-        return options.add("tinyInt1isBit=false").add("yearIsDateType=false").toString();
+        options.add("tinyInt1isBit=false");
+        if (postgresql) {
+            options.add("yearIsDateType=false");
+        }
+        return options.toString();
     }
 
     @Data
@@ -63,12 +69,16 @@ public class SyncProperties {
         private Path kdtsHome;
         private Duration kdtsTimeout = Duration.ofMinutes(30);
         private String metadataUrl = "jdbc:h2:file:./data/sync-meta-kingbase;AUTO_SERVER=TRUE";
+        private boolean requireUtf8GeneralCi = true;
+        private boolean autoCreateDatabase;
+        private String maintenanceDatabase = "kingbase";
     }
 
     @Getter
     @Setter
     public static class SourceProperties extends DataSourceProperties {
         private boolean ignoreFulltextIndexes;
+        private boolean kdtsSerialByDatabase;
     }
 
     @Data

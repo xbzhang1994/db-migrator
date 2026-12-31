@@ -153,6 +153,21 @@ public class MetadataRepository {
                 LocalDateTime.now());
     }
 
+    /** 仅在嵌入式 H2 启动时恢复中断记录。AUTO_SERVER 还存在远程会话时不能判定任务归属。 */
+    public void recoverInterruptedTasks() {
+        int recovered = jdbcTemplate.update("""
+                UPDATE sync_task_status
+                   SET status = 'FAILED', end_time = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP,
+                       error_message = '上次进程退出时未保存任务终态，请核实同步结果'
+                 WHERE status = 'RUNNING'
+                   AND NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.SESSIONS
+                                    WHERE SERVER IS NOT NULL OR CLIENT_ADDR IS NOT NULL)
+                """);
+        if (recovered > 0) {
+            log.warn("启动时将 {} 条未保存终态的同步任务标为失败，请核实同步结果", recovered);
+        }
+    }
+
     /**
      * 获取最新的任务状态
      */
@@ -177,6 +192,14 @@ public class MetadataRepository {
         String sql = "SELECT COUNT(*) FROM sync_table_metadata";
         Integer count = jdbcTemplate.queryForObject(sql, Integer.class);
         return count == null || count == 0;
+    }
+
+    /** 新建空库前同时检查目标绑定和表进度，兼容只有表进度的旧版 H2。 */
+    public boolean hasSyncState() {
+        return Boolean.TRUE.equals(jdbcTemplate.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM sync_completion)
+                    OR EXISTS (SELECT 1 FROM sync_table_metadata)
+                """, Boolean.class));
     }
 
     public void registerTarget(String targetKey) {

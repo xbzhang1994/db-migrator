@@ -1,5 +1,6 @@
 package com.sync.mysql2pgsql.dialect;
 
+import com.sync.mysql2pgsql.config.SyncProperties;
 import com.sync.mysql2pgsql.handler.InsertHandler;
 import com.sync.mysql2pgsql.handler.UpsertHandler;
 import com.sync.mysql2pgsql.model.IndexMetadata;
@@ -10,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 /**
@@ -28,6 +30,10 @@ public interface TargetDatabaseDialect {
      * @return 方言名称，如 "PostgreSQL"、"Oracle"
      */
     String getName();
+
+    /** 在连接池首次连接前准备目标数据库。仅在需要创建新库时查询已有同步进度。 */
+    default void prepareTargetDatabase(SyncProperties properties, BooleanSupplier hasSyncState) throws SQLException {
+    }
 
     // ========== DDL 生成 ==========
 

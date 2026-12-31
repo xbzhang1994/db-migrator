@@ -2,6 +2,7 @@ package com.sync.mysql2pgsql.handler;
 
 import com.sync.mysql2pgsql.model.ColumnMetadata;
 
+import java.math.BigInteger;
 import java.sql.ParameterMetaData;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -40,6 +41,13 @@ public class KingbaseWriteHandler extends PostgreSQLCompatibleWriteHandler {
             return statement.getParameterMetaData();
         }
         return null;
+    }
+
+    @Override
+    void bindBit(PreparedStatement statement, int parameter, String bits) throws SQLException {
+        // 金仓 MySQL 模式的 BIT 以十六进制接收 JDBC 文本参数。
+        String hex = new BigInteger(bits, 2).toString(16);
+        statement.setObject(parameter, (hex.length() % 2 == 0 ? "0x" : "0x0") + hex, Types.OTHER);
     }
 
     @Override

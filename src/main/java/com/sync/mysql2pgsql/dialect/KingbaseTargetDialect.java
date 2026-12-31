@@ -1,5 +1,6 @@
 package com.sync.mysql2pgsql.dialect;
 
+import com.sync.mysql2pgsql.config.SyncProperties;
 import com.sync.mysql2pgsql.handler.InsertHandler;
 import com.sync.mysql2pgsql.handler.KingbaseWriteHandler;
 import com.sync.mysql2pgsql.handler.UpsertHandler;
@@ -16,6 +17,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 /** 人大金仓 V9 B0025 MySQL 兼容模式的目标方言。 */
@@ -26,6 +28,11 @@ public class KingbaseTargetDialect implements TargetDatabaseDialect {
     @Override
     public String getName() {
         return "Kingbase";
+    }
+
+    @Override
+    public void prepareTargetDatabase(SyncProperties properties, BooleanSupplier hasSyncState) throws SQLException {
+        KingbaseTargetDatabase.prepare(properties.getTarget(), properties.getKingbase(), hasSyncState);
     }
 
     @Override

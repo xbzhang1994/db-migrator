@@ -1,17 +1,20 @@
 package com.sync.mysql2pgsql.config;
 
 import com.sync.mysql2pgsql.dialect.TargetDatabaseDialect;
+import com.sync.mysql2pgsql.repository.MetadataRepository;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.jdbc.DataSourceBuilder;
+import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import javax.sql.DataSource;
+import java.sql.SQLException;
 
 @Slf4j
 @Configuration
@@ -56,8 +59,7 @@ public class DataSourceConfig {
         HikariConfig config = new HikariConfig();
 
         // 基础配置
-        // 源是 MySQL 时，使用统一的 sourceJdbcUrl() 添加必要参数（tinyInt1isBit=false 等）
-        config.setJdbcUrl("mysql".equalsIgnoreCase(props.getType()) ? syncProperties.sourceJdbcUrl() : props.getUrl());
+        config.setJdbcUrl(syncProperties.sourceJdbcUrl());
         config.setUsername(props.getUsername());
         config.setPassword(props.getPassword());
         config.setDriverClassName(props.getDriverClassName());
@@ -99,23 +101,18 @@ public class DataSourceConfig {
      * PostgreSQL/人大金仓 目标数据库连接池（动态检测可用连接数）
      */
     @Bean(name = "targetDataSource")
-    public DataSource targetDataSource() {
+    @DependsOnDatabaseInitialization
+    public DataSource targetDataSource(MetadataRepository metadataRepository) throws SQLException {
         SyncProperties.DataSourceProperties props = syncProperties.getTarget();
         SyncProperties.HikariProperties hikari = props.getHikari();
 
         HikariConfig config = new HikariConfig();
 
-        String url = props.getUrl();
-        String driver = props.getDriverClassName();
-        if ("kingbase".equalsIgnoreCase(props.getType())
-                && (url == null || !url.startsWith("jdbc:kingbase8://") || !"com.kingbase8.Driver".equals(driver))) {
-            throw new IllegalArgumentException("KingbaseES 目标要求 sync.target.url 使用 jdbc:kingbase8://，"
-                    + "并将 sync.target.driver-class-name 配置为 com.kingbase8.Driver");
-        }
-        config.setJdbcUrl(url);
+        targetDialect.prepareTargetDatabase(syncProperties, metadataRepository::hasSyncState);
+        config.setJdbcUrl(props.getUrl());
         config.setUsername(props.getUsername());
         config.setPassword(props.getPassword());
-        config.setDriverClassName(driver);
+        config.setDriverClassName(props.getDriverClassName());
 
         // 使用方言提供的连接初始化 SQL
         String connectionInitSql = targetDialect.getConnectionInitSql();

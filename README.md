@@ -126,12 +126,22 @@ KDTS 创建缺少的表。应用检查已有列类型和主键，并恢复支持
 
 ### 1. 确认金仓模式并配置目标
 
-在目标金仓数据库中执行以下 SQL，确认 `SHOW database_mode` 返回 `mysql`。已验证的组合是 MySQL 5.7、KingbaseES V009R001C001B0025 和 KDTS CLI 1.0.5.337。
+目标金仓必须使用 MySQL 兼容模式。默认启用严格检查，目标库的编码和默认排序规则须为 `UTF8` 和 `utf8_general_ci`。可在已有目标库中核查。
 
 ```sql
 SELECT version();
 SHOW database_mode;
+SELECT pg_catalog.pg_encoding_to_char(encoding), daticulocale, datcollate
+FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database();
 ```
+
+| `sync.kingbase` 配置 | 默认值 | 行为 |
+| --- | --- | --- |
+| `require-utf8-general-ci` | `true` | 启动和同步时检查编码与排序规则。沿用 `SQL_ASCII` 或无法读取 `daticulocale` 的旧库时可设为 `false`。两种设置下，全量和增量同步都要求金仓采用 MySQL 兼容模式。 |
+| `auto-create-database` | `false` | 仅严格模式下有效。设为 `true` 后，若目标库不存在且 H2 中没有目标绑定和表进度，启动时会通过同实例的维护库创建目标库。 |
+| `maintenance-database` | `kingbase` | 自动建库使用的维护库。迁移账号需要能连接该库并有 `CREATEDB` 权限。 |
+
+已有库不会被自动重建或更改数据库级排序规则。若目标库不存在，但 H2 保留着旧的目标绑定或表进度，工具会在建库前停止并保留这些记录。请先检查目标地址。确认要迁入新库时，即使新旧库同名，也要把 `sync.kingbase.metadata-url` 指向新的 H2 文件，再启动服务并执行全量同步。
 
 创建 `migration-2kb.yml`。选择 `sync.target.type: kingbase`，按示例使用项目根目录的 KDTS。
 
@@ -158,6 +168,9 @@ sync:
     kdts-home: "${KDTS_HOME:./KDTS-CLI}"
     kdts-timeout: 30m
     metadata-url: "jdbc:h2:file:./data/sync-meta-kingbase;AUTO_SERVER=TRUE"
+    require-utf8-general-ci: true
+    auto-create-database: false
+    maintenance-database: kingbase
   ignore:
     databases: [information_schema, mysql, performance_schema, sys]
     tables:
@@ -190,7 +203,23 @@ curl -fsS http://127.0.0.1:58139/api/sync/status
 
 KDTS 建表并迁移约束和索引。应用补建缺失的普通 B-tree 索引，迁移表、列和索引注释。目标编码为 `SQL_ASCII` 时，应用按 UTF-8 所需的字节数扩充受限长度的字符串列。重复查询 `/status`，按下文的验收步骤确认完成。 [金仓迁移工具手册](https://help.kingbase.com.cn/v9.4.12/development/application-develop-guide/tools/migrate_tools.html)
 
+金仓只会为本轮新建、完全缺少主键的表尝试恢复主键。程序先确认源端是列顺序一致、没有前缀的普通升序 B-tree 主键，再在事务中锁表，复查目标仍无主键且没有数据。补建后重新校验主键和外键。已有表、非空表或主键定义冲突时会停止。
+
+### 4. 检查金仓列类型和排序规则
+
+- 源连接池和 KDTS 统一按整数读取 MySQL `TINYINT(1)`，保留真正的 `BIT(1)`。全量和增量写入前都会检查目标整数列能否容纳源值。如果旧列误建为 `BIT` 或 `BOOLEAN`，应先确认业务定义，再改型并按主键从 MySQL 恢复原值。`reset` 只清理迁移元数据。
+- 金仓 `BIT` 参数以 `0x` 开头的十六进制文本写入。核对时按位值比较，忽略前导零，兼容 `0x` 和 `0X` 前缀。
+- 新表中的 `DATETIME(p)` 保留小数秒精度，未指定精度时使用 `DATETIME(0)`。历史表中误建的 `TIMESTAMP` 列需要单独核对和改型。
+- 对于显式声明的 `FLOAT(M,D)` 和 `DOUBLE(M,D)`，全量结构同步会补齐精度和范围约束。改型前会锁表检查已有值，转换会改变历史值时停止。增量同步只检查，发现精度或约束缺失时会在写入前报出具体列。
+- 如果旧版范围约束可能放行舍入后越界的值（例如 `FLOAT(10,2)` 的 `100000000`），增量会提示先执行全量结构同步。全量会保留旧约束并添加 `chk_mysql_float_v2_` 开头的新约束。若已有数据越界，事务会回滚，请先核对源值和目标值。
+- 严格模式下，普通新文本列继承目标库默认排序规则。对 MySQL 使用 `_bin` 的列，全量阶段会在事务中改用金仓 `utf8_bin`，增量阶段发现不匹配会在写入前停止。
+- 两种模式都会在全量建表后和增量写入前报告列排序规则差异。继承默认排序规则的目标列按数据库实际规则比较，优先读取 `daticulocale`，旧库回退到 `datcollate`。一般差异只告警，保持同步。将 `logging.level.com.sync.mysql2pgsql.converter.KingbaseColumnCollations` 设为 `DEBUG` 可查看完整列清单。请使用业务查询复核大小写、重音、尾随空格和唯一性约束。
+
 ## 两条路径的验收、重跑和增量
+
+KDTS 正常退出也会核对建表数量。仅当日志明确记录 `ConcurrentModificationException`、退出码为零、对象失败数为零、报告和实际清单都显示部分建表成功时，程序才按源库对缺表重试一次。复查仍缺表或出现其他错误时停止。
+
+若 KDTS 在多库并发启动时出现此异常，可设置 `sync.source.kdts-serial-by-database=true`，从首次建表就按源库依次启动 KDTS。该选项默认关闭。串行模式会增加进程启动耗时，数据写入和核对仍按连接池容量并发执行。金仓依靠 KDTS 创建外键，发现源库存在跨库外键时仍合并建表并记录告警。
 
 ### 确认迁移完成
 
@@ -294,6 +323,8 @@ curl -fsS -X POST "${SYNC_URL}/auto-incremental/stop"
 - `INCREMENTAL_SYNC` - 增量同步
 - `DATA_CHECK` - 数据核对
 
+核对进行中，`totalTables` 仅统计参与逐行核对的有主键表，`completedTables` 按核对成功的表递增。`currentTable` 显示一张正在核对的表，当前没有活动表时为空。逐表进度在内存中刷新，阶段切换时保存到 H2。任务成功结束后，两个计数恢复为本次参与数据同步的表数，包含无主键表。
+
 ### GET /api/sync/health
 
 返回 Java 服务的健康状态。
@@ -347,11 +378,13 @@ curl -fsS -X POST "${SYNC_URL}/auto-incremental/stop"
 - PostgreSQL 中非自增的 `BIGINT UNSIGNED` 映射为 `numeric`，自增列走 `bigserial`，上限为有符号 `bigint`。金仓使用 `BIGINT UNSIGNED`。金仓首次建表时，如果源自增计数器超过 `Long.MAX_VALUE`，仍会受到当前 KDTS 的限制。
 - 默认将 MySQL `FULLTEXT` 映射为 GIN 全文索引，分词和查询语法遵循目标库。可通过 `sync.source.ignore-fulltext-indexes` 跳过。
 - 源端字符排序规则、视图、存储过程、函数、源端触发器和源端删除需要单独处理。
-- 金仓生成列支持已验证的 `STORED` 整数算术和简单文本 `CASE WHEN`。原生 `ON UPDATE` 遵循金仓行为，值未变化的 `UPDATE` 也可能触发。
+- 金仓在空表上将受支持的 MySQL `VIRTUAL` 或 `STORED` 生成列恢复为 `STORED`，生成值会占用存储空间。支持已验证的整数算术、简单文本和整数常量 `CASE WHEN`，例如 `CASE WHEN deleted = 0 THEN 1 ELSE NULL END`。无法安全保留表达式或依赖的唯一约束时停止。原生 `ON UPDATE` 遵循金仓行为，值未变化的 `UPDATE` 也可能触发。
 
 ## 元数据管理
 
 每套源、目标连接各使用独立的 H2 文件，同一套连接重启后继续使用原文件。示例 URL 对应的文件位于启动目录下。
+
+关闭服务时会停止调度，通知手动任务中断，并为保存终态最多等待 10 秒。强杀进程或 H2 已关闭时，终态可能来不及落盘。下次启动会将遗留的 `RUNNING` 任务标为 `FAILED`，保留进度和已有全量完成标记。H2 有远程会话时会跳过自动恢复，以免改动其他实例的任务。请勿让多个迁移服务共用同一份 H2。恢复记录只说明终态缺失，已提交的业务数据需要单独核对。
 
 | 迁移路径 | 配置项 | 默认文件 |
 | --- | --- | --- |
@@ -414,6 +447,8 @@ sync:
 ```
 
 逐行核对仅适用于有主键表。无主键表首次会全量重载，后续 `truncate-no-pk-tables: true` 时在每轮增量清空目标表并重新装载，设为 `false` 时增量跳过。
+
+MySQL 单列整型主键表按 `sync.settings.check-batch-size` 分页核对，每张表使用一个可重复读事务，分页游标保留无符号大整数精度。源主键为空、重复或倒退时会停止本表核对并回滚本表修复。读取异常的源连接会从 Hikari 连接池移除。复合主键等其他表保留原核对方式。不同表的快照时间可能不同，正式切换前仍需在停写窗口复核。
 
 ## 性能优化
 

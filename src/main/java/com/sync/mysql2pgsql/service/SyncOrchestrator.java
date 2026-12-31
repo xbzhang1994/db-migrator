@@ -8,8 +8,11 @@ import com.sync.mysql2pgsql.model.SyncProgress;
 import com.sync.mysql2pgsql.model.SyncStatus;
 import com.sync.mysql2pgsql.model.TableMetadata;
 import com.sync.mysql2pgsql.repository.MetadataRepository;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Service;
 import org.springframework.util.DigestUtils;
@@ -17,6 +20,7 @@ import org.springframework.util.DigestUtils;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ScheduledFuture;
@@ -27,7 +31,10 @@ import java.util.concurrent.atomic.AtomicReference;
 @Slf4j
 @Service
 @RequiredArgsConstructor
+@DependsOnDatabaseInitialization
 public class SyncOrchestrator {
+
+    private static final Duration SHUTDOWN_WAIT = Duration.ofSeconds(10);
 
     private final DDLSyncService ddlSyncService;
     private final DataSyncService dataSyncService;
@@ -42,14 +49,54 @@ public class SyncOrchestrator {
     private final AtomicReference<SyncProgress> currentProgress = new AtomicReference<>();
     private final AtomicBoolean autoIncrementalRunning = new AtomicBoolean(false);
     private boolean incrementalCycleRunning;
+    private volatile boolean shuttingDown;
+    private Thread syncWorker;
+    private boolean savingTerminalStatus;
 
     private ScheduledFuture<?> autoIncrementalTask;
     private LocalDateTime lastIncrementalTime;
+
+    @PostConstruct
+    void recoverInterruptedTasks() {
+        metadataRepository.recoverInterruptedTasks();
+    }
+
+    @PreDestroy
+    void shutdown() {
+        Thread worker;
+        synchronized (this) {
+            shuttingDown = true;
+            stopAutoIncremental();
+            worker = syncWorker;
+            if (worker == null || !worker.isAlive()) {
+                return;
+            }
+            if (!savingTerminalStatus) {
+                worker.interrupt();
+            }
+        }
+        // 终态发布也需要编排器锁，必须在锁外等工作线程归还连接。
+        try {
+            if (!worker.join(SHUTDOWN_WAIT)) {
+                log.warn("同步线程未在 {} 秒内退出，未保存的终态将在下次启动时检查", SHUTDOWN_WAIT.toSeconds());
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("等待同步任务结束时被中断", e);
+        }
+    }
+
+    private void ensureActive() {
+        if (shuttingDown) {
+            throw new IllegalStateException("服务正在关闭，同步已中断");
+        }
+    }
 
     /**
      * 启动同步流程（自动判断全量/增量）
      */
     public synchronized void startSync() {
+        ensureActive();
         if (targetDialect.requiresCompleteSync() && (autoIncrementalRunning.get() || incrementalCycleRunning)) {
             throw new IllegalStateException("自动增量同步已启动，请停止后再启动手动同步");
         }
@@ -68,26 +115,47 @@ public class SyncOrchestrator {
                 .startTime(LocalDateTime.now())
                 .build();
 
-        metadataRepository.saveTaskStatus(progress);
-        currentProgress.set(progress);
+        saveRunningProgress(progress);
 
         log.info("========================================");
         log.info("同步任务启动: {}", taskId);
         log.info("========================================");
 
         // 在新线程中执行同步（避免阻塞 API 调用）
-        Thread.ofVirtual().start(() -> {
+        savingTerminalStatus = false;
+        syncWorker = Thread.ofVirtual().name(taskId).start(() -> {
             try {
                 executeSync(progress);
             } catch (Exception e) {
+                synchronized (this) {
+                    savingTerminalStatus = true;
+                }
+                // 避免 Hikari 在获取 H2 连接时因当前线程的中断标志而直接失败。
+                boolean interrupted = Thread.interrupted();
                 log.error("同步任务执行失败", e);
                 progress.setStatus(SyncStatus.FAILED);
-                progress.setErrorMessage(e.getMessage());
+                progress.setErrorMessage(shuttingDown ? "服务关闭时同步中断，请核实同步结果" : e.getMessage());
                 progress.setEndTime(LocalDateTime.now());
-                metadataRepository.saveTaskStatus(progress);
-                currentProgress.set(progress);
+                try {
+                    metadataRepository.saveTaskStatus(progress);
+                } catch (RuntimeException saveFailure) {
+                    log.error("保存任务 {} 的失败状态时出错", taskId, saveFailure);
+                } finally {
+                    // 即使 H2 不可用也释放本轮，发布后旧线程不再写入当前进度。
+                    currentProgress.set(progress);
+                    if (interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
             }
         });
+    }
+
+    private void saveRunningProgress(SyncProgress progress) {
+        ensureActive();
+        metadataRepository.saveTaskStatus(progress);
+        // 工作线程继续修改自己的对象，外部只看到已经发布的进度快照。
+        currentProgress.set(progress.toBuilder().build());
     }
 
     /**
@@ -118,16 +186,22 @@ public class SyncOrchestrator {
         executeDataCheck(progress, tables);
 
         // 增量同步和数据核对修复都会带着源数据的 id 写入，序列不会随之推进，这里再调一次
+        ensureActive();
         dataSyncService.adjustSequences(tables);
+        synchronized (this) {
+            ensureActive();
+            savingTerminalStatus = true;
+        }
         if (strict && isFirstRun) {
             metadataRepository.completeFullSync(targetKey);
         }
 
         // 任务完成
+        progress.setTotalTables(tables.size());
+        progress.setCompletedTables(tables.size());
         progress.setStatus(SyncStatus.COMPLETED);
         progress.setEndTime(LocalDateTime.now());
         metadataRepository.saveTaskStatus(progress);
-        currentProgress.set(progress);
 
         log.info("========================================");
         log.info("同步任务完成: {}", progress.getTaskId());
@@ -135,13 +209,14 @@ public class SyncOrchestrator {
                 java.time.Duration.between(progress.getStartTime(), progress.getEndTime()).getSeconds());
         log.info("========================================");
 
-        // 如果启用了自动增量同步，启动自动增量循环
-        if (autoIncrementalConfig.isEnabled()) {
-            int delay = isFirstRun ? autoIncrementalConfig.getInitialDelaySeconds()
-                    : autoIncrementalConfig.getIntervalSeconds();
-            log.info("自动增量同步已启用，将在 {} 秒后开始{}增量同步循环",
-                    delay, isFirstRun ? "第一轮" : "");
-            startAutoIncremental(delay);
+        // 自动增量交接和终态发布与启动、重置互斥。终态可见后本轮不再回写。
+        synchronized (this) {
+            if (!shuttingDown && autoIncrementalConfig.isEnabled()) {
+                int delay = isFirstRun ? autoIncrementalConfig.getInitialDelaySeconds()
+                        : autoIncrementalConfig.getIntervalSeconds();
+                startAutoIncremental(delay, true);
+            }
+            currentProgress.set(progress);
         }
     }
 
@@ -151,32 +226,32 @@ public class SyncOrchestrator {
     private List<TableMetadata> executeFirstRun(SyncProgress progress) throws Exception {
         log.info(">>> 阶段 1: DDL 同步");
         progress.setCurrentPhase(SyncPhase.DDL_SYNC);
-        metadataRepository.saveTaskStatus(progress);
+        saveRunningProgress(progress);
 
         List<TableMetadata> structureTables = ddlSyncService.syncDDL();
         List<TableMetadata> tables = ddlSyncService.filterDataTables(structureTables);
         progress.setTotalTables(tables.size());
-        metadataRepository.saveTaskStatus(progress);
+        saveRunningProgress(progress);
 
         log.info(">>> 阶段 2: 全量数据同步");
         progress.setCurrentPhase(SyncPhase.FULL_SYNC);
         progress.setCompletedTables(0);
-        metadataRepository.saveTaskStatus(progress);
+        saveRunningProgress(progress);
 
-        // 每张表同步成功后更新进度（回调在工作线程并发执行，加锁保证计数和当前表一起写入）
-        // 状态接口读的是同一个 progress 对象，所以这里只改内存，不逐表写 H2
+        // 并发回调在同一把锁内更新并发布计数和表名，不逐表写 H2。
         AtomicInteger doneTables = new AtomicInteger();
         dataSyncService.fullSync(tables, table -> {
             synchronized (progress) {
                 progress.setCompletedTables(doneTables.incrementAndGet());
                 progress.setCurrentTable(table.getSourceDatabase() + "." + table.getSourceTable());
+                currentProgress.set(progress.toBuilder().build());
             }
         });
         // 最终值取实际成功的表数（失败的表不计入）
         synchronized (progress) {
             progress.setCompletedTables(doneTables.get());
         }
-        metadataRepository.saveTaskStatus(progress);
+        saveRunningProgress(progress);
 
         return tables;
     }
@@ -188,12 +263,12 @@ public class SyncOrchestrator {
         // 根据当前配置读取本轮要同步数据的表。
         List<TableMetadata> tables = ddlSyncService.loadSynchronizedTables();
         progress.setTotalTables(tables.size());
-        metadataRepository.saveTaskStatus(progress);
+        saveRunningProgress(progress);
 
         log.info(">>> 阶段: 增量数据同步");
         progress.setCurrentPhase(SyncPhase.INCREMENTAL_SYNC);
         progress.setCompletedTables(0);
-        metadataRepository.saveTaskStatus(progress);
+        saveRunningProgress(progress);
 
         IncrementalSyncService.IncrementalSyncResult result =
                 incrementalSyncService.incrementalSync(tables);
@@ -201,7 +276,7 @@ public class SyncOrchestrator {
         progress.setIncrementalInserted(result.totalInserted);
         progress.setIncrementalUpdated(result.totalUpdated);
         progress.setCompletedTables(tables.size());
-        metadataRepository.saveTaskStatus(progress);
+        saveRunningProgress(progress);
 
         return tables;
     }
@@ -212,15 +287,32 @@ public class SyncOrchestrator {
     private void executeDataCheck(SyncProgress progress, List<TableMetadata> tables) throws Exception {
         log.info(">>> 阶段: 数据核对");
         progress.setCurrentPhase(SyncPhase.DATA_CHECK);
+        progress.setCurrentTable(null);
+        progress.setTotalTables(Math.toIntExact(tables.stream().filter(TableMetadata::isHasPrimaryKey).count()));
         progress.setCompletedTables(0);
-        metadataRepository.saveTaskStatus(progress);
+        saveRunningProgress(progress);
 
-        DataCheckService.DataCheckResult result = dataCheckService.checkData(tables);
+        // 并行核对时展示仍在执行的一张表。回调只发布内存快照，阶段边界统一写 H2。
+        var activeTables = new LinkedHashSet<String>();
+        DataCheckService.DataCheckResult result = dataCheckService.checkData(tables, table -> {
+            synchronized (progress) {
+                activeTables.add(table.getFullSourceName());
+                progress.setCurrentTable(activeTables.getFirst());
+                currentProgress.set(progress.toBuilder().build());
+            }
+        }, table -> {
+            synchronized (progress) {
+                activeTables.remove(table.getFullSourceName());
+                progress.setCompletedTables(progress.getCompletedTables() + 1);
+                progress.setCurrentTable(activeTables.isEmpty() ? null : activeTables.getFirst());
+                currentProgress.set(progress.toBuilder().build());
+            }
+        });
 
         progress.setCheckDiffsFound(result.totalDiffsFound);
         progress.setCheckDiffsFixed(result.totalDiffsFixed);
-        progress.setCompletedTables(tables.size());
-        metadataRepository.saveTaskStatus(progress);
+        progress.setCurrentTable(null);
+        saveRunningProgress(progress);
     }
 
     /**
@@ -254,6 +346,7 @@ public class SyncOrchestrator {
      * 下次启动将执行全量同步
      */
     public synchronized void resetMetadata() {
+        ensureActive();
         // 再次检查是否有任务在运行
         if (isRunning() || (targetDialect.requiresCompleteSync() && incrementalCycleRunning)) {
             throw new IllegalStateException("有同步任务正在运行，无法重置元数据");
@@ -279,12 +372,14 @@ public class SyncOrchestrator {
      * enabled 配置只控制同步完成后是否自动启动循环
      */
     public synchronized void startAutoIncremental() {
-        startAutoIncremental(0);
+        startAutoIncremental(0, false);
     }
 
-    private synchronized void startAutoIncremental(int initialDelaySeconds) {
-        if (targetDialect.requiresCompleteSync()
-                && (isRunning() || incrementalCycleRunning || !metadataRepository.hasCompletedFullSync(targetKey()))) {
+    // 调用方已持有编排器锁。自动交接时本轮仍显示 RUNNING，仍须确认 H2 的全量完成标记。
+    private void startAutoIncremental(int initialDelaySeconds, boolean finishingSync) {
+        ensureActive();
+        if (targetDialect.requiresCompleteSync() && ((!finishingSync && isRunning())
+                || incrementalCycleRunning || !metadataRepository.hasCompletedFullSync(targetKey()))) {
             throw new IllegalStateException("首次全量同步完成后才能启动自动增量同步");
         }
         if (autoIncrementalRunning.get()) {
@@ -295,7 +390,12 @@ public class SyncOrchestrator {
         autoIncrementalRunning.set(true);
         log.info("启动自动增量同步循环，间隔: {} 秒", autoIncrementalConfig.getIntervalSeconds());
 
-        scheduleNextIncremental(initialDelaySeconds);
+        try {
+            scheduleNextIncremental(initialDelaySeconds);
+        } catch (RuntimeException e) {
+            autoIncrementalRunning.set(false);
+            throw e;
+        }
     }
 
     /**

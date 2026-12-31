@@ -110,8 +110,8 @@ public class MySQLSourceDialect implements SourceDatabaseDialect {
             }
         }
 
-        // 2. 获取 MySQL 特有信息（ON UPDATE, GENERATED）
-        String sql = "SELECT COLUMN_NAME, EXTRA, GENERATION_EXPRESSION " +
+        // 2. 获取 JDBC 列元数据未提供的 MySQL 列属性。
+        String sql = "SELECT COLUMN_NAME, COLUMN_TYPE, EXTRA, GENERATION_EXPRESSION, COLLATION_NAME " +
                      "FROM INFORMATION_SCHEMA.COLUMNS " +
                      "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
 
@@ -122,14 +122,18 @@ public class MySQLSourceDialect implements SourceDatabaseDialect {
             try (ResultSet rs = pstmt.executeQuery()) {
                 while (rs.next()) {
                     String columnName = rs.getString("COLUMN_NAME");
+                    String declaredType = rs.getString("COLUMN_TYPE");
                     String extra = rs.getString("EXTRA");
                     String genExpr = rs.getString("GENERATION_EXPRESSION");
+                    String collation = rs.getString("COLLATION_NAME");
 
                     // 查找对应的列并设置扩展信息
                     columns.stream()
                             .filter(col -> col.getColumnName().equals(columnName))
                             .findFirst()
                             .ifPresent(col -> {
+                                col.setDeclaredType(declaredType);
+                                col.setCollationName(collation);
                                 // ON UPDATE 表达式
                                 if (extra != null && extra.toLowerCase().contains("on update")) {
                                     col.setOnUpdateExpression(extra);
@@ -151,7 +155,7 @@ public class MySQLSourceDialect implements SourceDatabaseDialect {
                 }
             }
         } catch (SQLException e) {
-            log.warn("获取 MySQL 扩展信息失败: {}.{} - {}", database, table, e.getMessage());
+            log.warn("获取 MySQL 扩展信息失败: {}.{} - {}", database, table, e.getMessage(), e);
         }
 
         // 3. 获取主键信息（支持复合主键）
@@ -469,6 +473,11 @@ public class MySQLSourceDialect implements SourceDatabaseDialect {
         // 2. fetchSize = Integer.MIN_VALUE (触发流式读取)
         // 注意：Statement 的类型在创建时已确定，这里只能设置 fetchSize
         stmt.setFetchSize(Integer.MIN_VALUE);
+    }
+
+    @Override
+    public boolean supportsKeysetCheck() {
+        return true;
     }
 
     @Override

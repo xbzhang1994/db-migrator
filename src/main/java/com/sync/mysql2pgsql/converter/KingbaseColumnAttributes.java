@@ -24,9 +24,11 @@ final class KingbaseColumnAttributes {
     private static final Pattern EXPRESSION_TOKEN = Pattern.compile(
             "\\s+|`(?:``|[^`])+`|[A-Za-z_][A-Za-z0-9_$]*|[0-9]+|[()+*-]");
     private static final String BACKTICK_IDENTIFIER = "`((?:``|[^`])+)`";
-    private static final Pattern TEXT_CASE = Pattern.compile("(?i)\\s*\\(\\s*case\\s+when\\s*\\(\\s*"
-            + BACKTICK_IDENTIFIER + "\\s*=\\s*([+-]?[0-9]+)\\s*\\)\\s*then\\s+" + BACKTICK_IDENTIFIER
-            + "\\s+else\\s+null\\s+end\\s*\\)\\s*");
+    private static final String CASE_PREFIX = "(?i)\\s*\\(\\s*case\\s+when\\s*\\(\\s*"
+            + BACKTICK_IDENTIFIER + "\\s*=\\s*([+-]?[0-9]+)\\s*\\)\\s*then\\s+";
+    private static final String CASE_SUFFIX = "\\s+else\\s+null\\s+end\\s*\\)\\s*";
+    private static final Pattern TEXT_CASE = Pattern.compile(CASE_PREFIX + BACKTICK_IDENTIFIER + CASE_SUFFIX);
+    private static final Pattern INTEGER_CASE = Pattern.compile(CASE_PREFIX + "([+-]?[0-9]+)" + CASE_SUFFIX);
     private static final Pattern TARGET_TEXT_TYPE = Pattern.compile(
             "(?i)(?:character varying|varchar)(?:\\([0-9]+(?: (?:char|byte))?\\))?|text");
     private static final Set<String> SOURCE_TEXT_TYPES = Set.of("VARCHAR", "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT");
@@ -37,9 +39,12 @@ final class KingbaseColumnAttributes {
             SELECT a.attgenerated, pg_catalog.format_type(a.atttypid, a.atttypmod),
                    a.atthasdef OR a.attacl IS NOT NULL OR a.attinhcount > 0
                    OR EXISTS (SELECT 1 FROM unnest(a.attoptions) option WHERE option !~ '^column_id=[0-9]+$')
-                   OR a.attcollation <> t.typcollation AS has_attributes_to_preserve
+                   AS has_attributes_to_preserve,
+                   n.nspname, c.collname
             FROM pg_catalog.pg_attribute a
             JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+            LEFT JOIN pg_catalog.pg_collation c ON c.oid = a.attcollation AND c.oid <> t.typcollation
+            LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace
             WHERE a.attrelid = pg_catalog.to_regclass(?) AND a.attname = ? AND a.attnum > 0 AND NOT a.attisdropped
             """;
 
@@ -115,8 +120,10 @@ final class KingbaseColumnAttributes {
             if (!result.getString(1).isEmpty()) {
                 return;
             }
-            if (!"STORED".equalsIgnoreCase(column.getGenerationType())) {
-                throw generationError(table, column, "只支持补建 STORED 生成列");
+            // 金仓 V9 以 STORED 保留生成值及依赖它的唯一约束。表达式仍须通过下方白名单。
+            if (!"STORED".equalsIgnoreCase(column.getGenerationType())
+                    && !"VIRTUAL".equalsIgnoreCase(column.getGenerationType())) {
+                throw generationError(table, column, "无法确定源生成列的存储方式");
             }
             String columnName = column.getColumnName();
             if (result.getBoolean(3) || column.isPrimaryKey()) {
@@ -136,8 +143,11 @@ final class KingbaseColumnAttributes {
             }
             String quoted = SqlUtils.quoteIdentifier(columnName);
             String notNull = column.isNullable() ? "" : " NOT NULL";
+            String collationName = result.getString(5);
+            String collation = collationName == null ? "" : " COLLATE " + SqlUtils.quoteIdentifier(result.getString(4))
+                    + "." + SqlUtils.quoteIdentifier(collationName);
             ddl.execute("ALTER TABLE " + tableName + " DROP COLUMN " + quoted
-                    + ", ADD COLUMN " + quoted + " " + targetType
+                    + ", ADD COLUMN " + quoted + " " + targetType + collation
                     + " GENERATED ALWAYS AS (" + expression + ") STORED" + notNull);
             for (UniqueConstraint constraint : constraints) {
                 ddl.execute("ALTER TABLE " + tableName + " ADD CONSTRAINT " + SqlUtils.quoteIdentifier(constraint.name())
@@ -165,27 +175,42 @@ final class KingbaseColumnAttributes {
 
     static String generationExpression(TableMetadata table, ColumnMetadata column, String targetType)
             throws SQLException {
+        String expression = column.getGenerationExpression();
         if (isSignedInteger(column) && SIGNED_INTEGER_TYPES.contains(targetType.toUpperCase(Locale.ROOT))) {
+            Matcher integerCase = INTEGER_CASE.matcher(expression == null ? "" : expression);
+            if (integerCase.matches()) {
+                return caseExpression(table, column, integerCase, caseNumber(table, column, integerCase.group(3)));
+            }
             return integralExpression(table, column);
         }
         if (isSourceText(column) && TARGET_TEXT_TYPE.matcher(targetType).matches()) {
-            String expression = column.getGenerationExpression();
             Matcher textCase = TEXT_CASE.matcher(expression == null ? "" : expression);
             if (textCase.matches()) {
-                ColumnMetadata flag = resolveColumn(table, column, textCase.group(1).replace("``", "`"));
                 ColumnMetadata value = resolveColumn(table, column, textCase.group(3).replace("``", "`"));
-                if (isSignedInteger(flag) && isSourceText(value) && !isGenerated(flag) && !isGenerated(value)) {
-                    try {
-                        long literal = Long.parseLong(textCase.group(2));
-                        return "CASE WHEN " + SqlUtils.quoteIdentifier(flag.getColumnName()) + "::bigint = " + literal
-                                + " THEN " + SqlUtils.quoteIdentifier(value.getColumnName()) + " ELSE NULL END";
-                    } catch (NumberFormatException exception) {
-                        throw generationError(table, column, "CASE 的整数常量超出有符号 64 位范围");
-                    }
+                if (isSourceText(value) && !isGenerated(value)) {
+                    return caseExpression(table, column, textCase, SqlUtils.quoteIdentifier(value.getColumnName()));
                 }
             }
         }
         throw generationError(table, column, "类型或生成表达式超出已验证范围");
+    }
+
+    private static String caseExpression(TableMetadata table, ColumnMetadata column, Matcher match, String value)
+            throws SQLException {
+        ColumnMetadata flag = resolveColumn(table, column, match.group(1).replace("``", "`"));
+        if (!isSignedInteger(flag) || isGenerated(flag)) {
+            throw generationError(table, column, "CASE 条件只支持普通有符号整数列");
+        }
+        return "CASE WHEN " + SqlUtils.quoteIdentifier(flag.getColumnName()) + "::bigint = "
+                + caseNumber(table, column, match.group(2)) + " THEN " + value + " ELSE NULL END";
+    }
+
+    private static String caseNumber(TableMetadata table, ColumnMetadata column, String text) throws SQLException {
+        try {
+            return Long.toString(Long.parseLong(text));
+        } catch (NumberFormatException exception) {
+            throw generationError(table, column, "CASE 的整数常量超出有符号 64 位范围");
+        }
     }
 
     private static String integralExpression(TableMetadata table, ColumnMetadata column) throws SQLException {

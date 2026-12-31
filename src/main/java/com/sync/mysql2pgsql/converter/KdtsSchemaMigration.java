@@ -17,6 +17,7 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -70,6 +71,57 @@ final class KdtsSchemaMigration {
     KdtsSchemaMigration(SyncProperties properties, Target targetType) {
         this.properties = properties;
         this.targetType = targetType;
+    }
+
+    void provisionMissingTables(Connection source, Connection target, List<TableMetadata> missing,
+                                String sourceVersion, String targetVersion) throws SQLException {
+        if (properties.getSource().isKdtsSerialByDatabase()) {
+            var groups = groupByDatabase(missing);
+            if (groups.size() > 1) {
+                // 金仓在 KDTS 阶段创建外键，不能将可能相互依赖的库分到不同的建表进程。
+                if (targetType == Target.KINGBASE && MySQLSchemaSupport.hasCrossDatabaseForeignKeys(source, groups.keySet())) {
+                    log.warn("源库存在跨库外键，KDTS 保持合并建表");
+                } else {
+                    log.info("KDTS 按源库串行建表，共 {} 个库", groups.size());
+                    runByDatabase(source, groups, sourceVersion, targetVersion);
+                    if (!MySQLSchemaSupport.findMissingTables(target, missing).isEmpty()) {
+                        throw new SQLException("KDTS 串行建表结束后仍有缺表，已停止结构同步");
+                    }
+                    return;
+                }
+            }
+        }
+        try {
+            run(missing, sourceVersion, targetVersion, MySQLSchemaSupport.needsVendorIndexes(source, missing));
+        } catch (ConcurrentSchemaJobException firstFailure) {
+            List<TableMetadata> remaining = MySQLSchemaSupport.findMissingTables(target, missing);
+            if (remaining.isEmpty() || remaining.size() == missing.size()) {
+                throw firstFailure;
+            }
+            // KDTS 并行迁移多个源库时可能留下部分已建表，按源库重试余下的表。
+            log.warn("KDTS 建表部分完成，按源库重试剩余 {} 张表。{}", remaining.size(), firstFailure.getMessage());
+            try {
+                runByDatabase(source, groupByDatabase(remaining), sourceVersion, targetVersion);
+                if (!MySQLSchemaSupport.findMissingTables(target, remaining).isEmpty()) {
+                    throw new SQLException("KDTS 分库重试结束后仍有缺表，已停止结构同步");
+                }
+            } catch (SQLException retryFailure) {
+                retryFailure.addSuppressed(firstFailure);
+                throw retryFailure;
+            }
+        }
+    }
+
+    private static Map<String, List<TableMetadata>> groupByDatabase(List<TableMetadata> tables) {
+        return tables.stream().collect(Collectors.groupingBy(
+                TableMetadata::getSourceDatabase, LinkedHashMap::new, Collectors.toList()));
+    }
+
+    private void runByDatabase(Connection source, Map<String, List<TableMetadata>> groups,
+                               String sourceVersion, String targetVersion) throws SQLException {
+        for (List<TableMetadata> database : groups.values()) {
+            run(database, sourceVersion, targetVersion, MySQLSchemaSupport.needsVendorIndexes(source, database));
+        }
     }
 
     void run(List<TableMetadata> tables, String sourceVersion, String targetVersion, boolean migrateIndexes)
@@ -142,14 +194,15 @@ final class KdtsSchemaMigration {
         }
     }
 
-    private void verifyResult(Path output, int expectedTables, int exitCode) throws IOException, SQLException {
+    void verifyResult(Path output, int expectedTables, int exitCode) throws IOException, SQLException {
         int createdTables = 0;
         int failures = 0;
         boolean concurrentSchemaJobFailure = false;
         try (var reader = Files.newBufferedReader(output, StandardCharsets.UTF_8)) {
             String line;
             while ((line = reader.readLine()) != null) {
-                concurrentSchemaJobFailure |= line.startsWith("java.util.ConcurrentModificationException");
+                concurrentSchemaJobFailure |= line.equals("java.util.ConcurrentModificationException")
+                        || line.startsWith("java.util.ConcurrentModificationException:");
                 Matcher result = RESULT.matcher(line);
                 if (result.find()) {
                     failures += Integer.parseInt(result.group(3));
@@ -162,7 +215,7 @@ final class KdtsSchemaMigration {
         if (exitCode != 0 || failures != 0 || createdTables != expectedTables) {
             String reason = "KDTS 建表报告未通过，退出码 " + exitCode + "，已建 " + createdTables + "/" + expectedTables
                     + " 张表，失败对象 " + failures + " 个，诊断目录 " + output.getParent();
-            if (targetType == Target.POSTGRESQL && concurrentSchemaJobFailure
+            if (exitCode == 0 && concurrentSchemaJobFailure
                     && failures == 0 && createdTables > 0 && createdTables < expectedTables) {
                 throw new ConcurrentSchemaJobException(reason);
             }
@@ -252,10 +305,16 @@ final class KdtsSchemaMigration {
             } else if (kingbase && "BIGINT UNSIGNED".equals(sourceType) && !source.path("autoIncrement").asBoolean()) {
                 ((ObjectNode) rule.get("targetType")).put("name", "bigint unsigned");
             } else if (kingbase && "DATETIME".equals(sourceType)) {
-                // MySQL DATETIME 映射为金仓原生 DATETIME，而不是 TIMESTAMP
-                // 避免时区转换导致的时间偏移问题（ON UPDATE CURRENT_TIMESTAMP 快约 8 小时）
-                // ${SCALE} 占位符由 KDTS 替换为实际精度，支持 DATETIME(0) 到 DATETIME(6)
-                ((ObjectNode) rule.get("targetType")).put("name", "DATETIME(${SCALE})");
+                // KDTS 读取的长度是 JDBC 显示宽度。小数秒精度取 SCALE，未指定时按 MySQL 默认值 0 处理。
+                ((ObjectNode) source).remove(List.of("lengthMin", "lengthMax"));
+                ObjectNode target = (ObjectNode) rule.get("targetType");
+                target.remove(List.of("lengthMin", "lengthMax"));
+                target.put("name", "DATETIME");
+                ObjectNode mappingRule = (ObjectNode) rule;
+                mappingRule.put("regexMatchReplace", true);
+                mappingRule.putArray("regularExpressions").add("(?i)^DATETIME\\([0-9]+\\)$")
+                        .add("(?i)^DATETIME$");
+                mappingRule.putArray("regularReplacements").add("DATETIME(${SCALE})").add("DATETIME(0)");
             }
         }
         mapper.writeValue(mapping.toFile(), rules);

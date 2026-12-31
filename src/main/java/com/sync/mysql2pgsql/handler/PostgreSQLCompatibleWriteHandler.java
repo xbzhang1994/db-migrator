@@ -220,7 +220,7 @@ abstract class PostgreSQLCompatibleWriteHandler implements InsertHandler, Upsert
             if (value == null) {
                 statement.setNull(parameter, Types.OTHER);
             } else if ("BIT".equalsIgnoreCase(sourceType)) {
-                statement.setObject(parameter, bitValue(value, column), Types.OTHER);
+                bindBit(statement, parameter, bitValue(value, column));
             } else if (value instanceof String text) {
                 // 让目标列解析 JSON、日期和时间等类型的文本输入。
                 statement.setObject(parameter, truncateAtNul(text), Types.OTHER);
@@ -232,6 +232,10 @@ abstract class PostgreSQLCompatibleWriteHandler implements InsertHandler, Upsert
                 statement.setObject(parameter, value);
             }
         }
+    }
+
+    void bindBit(PreparedStatement statement, int parameter, String bits) throws SQLException {
+        statement.setObject(parameter, bits, Types.OTHER);
     }
 
     void bindBinary(PreparedStatement statement, int parameter, String sourceType, byte[] bytes,

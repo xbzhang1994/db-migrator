@@ -64,6 +64,11 @@ sync:
 
   kingbase:
     kdts-home: ${KDTS_HOME:./KDTS-CLI}
+    # 校验 UTF8 + utf8_general_ci，并为 MySQL 的 _bin 列保留区分大小写的比较
+    require-utf8-general-ci: true
+    # 仅严格模式生效。开启后只在目标库不存在时连接同实例维护库建库
+    auto-create-database: false
+    maintenance-database: kingbase
 
   # 同步设置
   settings:

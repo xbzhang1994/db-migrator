@@ -117,7 +117,7 @@ public class DDLSyncService {
                     log.warn("读取已登记表的元数据失败 {}: {}", saved.getFullSourceName(), e.getMessage());
                 }
             }
-            if (syncProperties.usesPostgreSqlKdts() && !refreshed.isEmpty()) {
+            if (!refreshed.isEmpty()) {
                 try (Connection target = targetDataSource.getConnection()) {
                     ddlConverter.validateExistingTables(target, refreshed);
                 }

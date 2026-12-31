@@ -9,6 +9,7 @@ import com.sync.mysql2pgsql.handler.UpsertHandler;
 import com.sync.mysql2pgsql.model.ColumnMetadata;
 import com.sync.mysql2pgsql.model.TableMetadata;
 import com.sync.mysql2pgsql.repository.MetadataRepository;
+import com.zaxxer.hikari.HikariDataSource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
@@ -27,7 +28,7 @@ import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.stream.Collectors;
+import java.util.function.Consumer;
 
 @Slf4j
 @Service
@@ -65,6 +66,14 @@ public class DataCheckService {
      * 按连接池允许的并发度核对表数据。
      */
     public DataCheckResult checkData(List<TableMetadata> tables) {
+        return checkData(tables, table -> {}, table -> {});
+    }
+
+    /**
+     * 工作线程在开始核对每张有主键表时回调，提交事务且更新检查时间后再回调成功。
+     */
+    public DataCheckResult checkData(List<TableMetadata> tables, Consumer<TableMetadata> onTableStarted,
+                                     Consumer<TableMetadata> onTableChecked) {
         List<TableMetadata> tablesWithKey = tables.stream().filter(TableMetadata::isHasPrimaryKey).toList();
         log.info("开始数据核对，共 {} 个有主键表", tablesWithKey.size());
         DataSyncService.TableWriteOrder writeOrder = DataSyncService.orderTableWrites(
@@ -76,9 +85,11 @@ public class DataCheckService {
         try (ExecutorService executor = Executors.newFixedThreadPool(maxConcurrency)) {
             writeOrder.execute(executor, tablesWithKey, table -> () -> {
                 try {
+                    onTableStarted.accept(table);
                     CheckResult result = checkTableData(table);
                     totalDiffsFound.addAndGet(result.diffsFound);
                     totalDiffsFixed.addAndGet(result.diffsFixed);
+                    onTableChecked.accept(table);
                 } catch (Exception e) {
                     log.error("核对表失败: {}", table.getFullSourceName(), e);
                     if (targetDialect.requiresCompleteSync()) {
@@ -104,9 +115,6 @@ public class DataCheckService {
             throw new SQLException("无法获取表 " + table.getFullSourceName() + " 的主键列");
         }
 
-        // 使用方言生成核对查询 SQL
-        String sourceSql = sourceDialect.buildCheckQuerySql(table);
-
         boolean checkAutomaticTimestamps = syncProperties.usesPostgreSqlKdts();
         List<ColumnMetadata> checkedColumns = table.getColumns().stream()
                 .filter(column -> column.getGenerationExpression() == null
@@ -118,28 +126,13 @@ public class DataCheckService {
         log.info("开始核对表 {} -> {}", table.getFullSourceName(), table.getFullTargetName());
 
         try (Connection sourceConn = sourceDataSource.getConnection();
-             Connection targetConn = targetDataSource.getConnection();
-             Statement sourceStmt = sourceConn.createStatement(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
-
-            // 使用方言配置流式读取
-            sourceDialect.configureCheckStatement(sourceStmt);
-
+             Connection targetConn = targetDataSource.getConnection()) {
             targetConn.setAutoCommit(false);
             try {
-                try (ResultSet sourceRows = sourceStmt.executeQuery(sourceSql)) {
-                    if (canCompareOrderedKeys(table)) {
-                        checkByOrderedKey(targetConn, table, sourceRows, checkedColumns, result);
-                    } else {
-                        checkByKeyLookup(targetConn, table, sourceRows, checkedColumns, result);
-                    }
-                }
+                checkRows(sourceConn, targetConn, table, checkedColumns, result);
                 targetConn.commit();
             } catch (SQLException | RuntimeException e) {
-                try {
-                    targetConn.rollback();
-                } catch (SQLException rollbackFailure) {
-                    e.addSuppressed(rollbackFailure);
-                }
+                rollbackAfterFailure(targetConn, e);
                 throw e;
             }
 
@@ -150,6 +143,57 @@ public class DataCheckService {
                 table.getFullSourceName(), result.rowsChecked, result.diffsFound, result.diffsFixed,
                 System.currentTimeMillis() - startTime);
         return result;
+    }
+
+    private void checkRows(Connection sourceConn, Connection targetConn, TableMetadata table,
+                           List<ColumnMetadata> columns, CheckResult result) throws SQLException {
+        boolean ordered = canCompareOrderedKeys(table);
+        try {
+            if (ordered && sourceDialect.supportsKeysetCheck()) {
+                // 在读取第一页之前开启快照，全部页读完再释放。
+                sourceConn.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+                sourceConn.setAutoCommit(false);
+                try {
+                    checkByOrderedKey(targetConn, table, (cursor, pageSize) ->
+                            cursor.checkPages(sourceConn, targetConn, columns, result, pageSize));
+                } catch (SQLException | RuntimeException e) {
+                    rollbackAfterFailure(sourceConn, e);
+                    throw e;
+                }
+                sourceConn.rollback();
+                return;
+            }
+
+            try (Statement stmt = sourceConn.createStatement(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
+                sourceDialect.configureCheckStatement(stmt);
+                try (ResultSet rows = stmt.executeQuery(sourceDialect.buildCheckQuerySql(table))) {
+                    if (ordered) {
+                        checkByOrderedKey(targetConn, table, (cursor, pageSize) ->
+                                cursor.checkPage(rows, targetConn, columns, result));
+                    } else {
+                        checkByKeyLookup(targetConn, table, rows, columns, result);
+                    }
+                }
+            }
+        } catch (SQLException | RuntimeException e) {
+            // 解码失败或关闭结果集异常后，驱动可能仍有未读数据，不能再借给下一张表。
+            if (sourceDataSource instanceof HikariDataSource pool) {
+                try {
+                    pool.evictConnection(sourceConn);
+                } catch (RuntimeException evictionFailure) {
+                    e.addSuppressed(evictionFailure);
+                }
+            }
+            throw e;
+        }
+    }
+
+    private static void rollbackAfterFailure(Connection connection, Exception failure) {
+        try {
+            connection.rollback();
+        } catch (SQLException | RuntimeException rollbackFailure) {
+            failure.addSuppressed(rollbackFailure);
+        }
     }
 
     private boolean canCompareOrderedKeys(TableMetadata table) {
@@ -169,27 +213,82 @@ public class DataCheckService {
                 });
     }
 
-    private void checkByOrderedKey(Connection targetConn, TableMetadata table, ResultSet sourceRows,
-                                   List<ColumnMetadata> checkedColumns, CheckResult result) throws SQLException {
+    @FunctionalInterface
+    private interface OrderedSource {
+        void read(OrderedCheck cursor, int pageSize) throws SQLException;
+    }
+
+    private void checkByOrderedKey(Connection targetConn, TableMetadata table, OrderedSource source) throws SQLException {
+        int pageSize = Math.max(1, syncProperties.getSettings().getCheckBatchSize());
         String key = table.getPrimaryKeyColumns().getFirst();
         String targetSql = targetDialect.buildSelectAllSql(table, key);
         try (Statement targetStmt = targetConn.createStatement()) {
-            targetStmt.setFetchSize(syncProperties.getSettings().getCheckBatchSize());
+            targetStmt.setFetchSize(pageSize);
             try (ResultSet targetRows = targetStmt.executeQuery(targetSql)) {
-                boolean targetHasRow = targetRows.next();
-                while (sourceRows.next()) {
-                    BigDecimal sourceKey = sourceRows.getBigDecimal(key);
-                    while (targetHasRow && sourceKey.compareTo(targetRows.getBigDecimal(key)) > 0) {
-                        log.warn("源数据缺失记录: {} PK={}", table.getFullSourceName(), targetRows.getObject(key));
-                        targetHasRow = targetRows.next();
-                    }
-                    boolean matches = targetHasRow && sourceKey.compareTo(targetRows.getBigDecimal(key)) == 0;
-                    checkSourceRow(targetConn, table, sourceRows, matches ? targetRows : null, checkedColumns, result);
-                    if (matches) {
-                        targetHasRow = targetRows.next();
+                source.read(new OrderedCheck(table, targetRows), pageSize);
+            }
+        }
+    }
+
+    /** 源端换页时保留目标当前位置和已核对的最后一个源主键。 */
+    private final class OrderedCheck {
+        private final TableMetadata table;
+        private final String key;
+        private final ResultSet target;
+        private boolean hasTarget;
+        private BigDecimal lastKey;
+
+        private OrderedCheck(TableMetadata table, ResultSet target) throws SQLException {
+            this.table = table;
+            this.key = table.getPrimaryKeyColumns().getFirst();
+            this.target = target;
+            this.hasTarget = target.next();
+        }
+
+        private void checkPages(Connection sourceConn, Connection targetConn, List<ColumnMetadata> columns,
+                                CheckResult result, int pageSize) throws SQLException {
+            try (PreparedStatement first = sourceConn.prepareStatement(sourceDialect.buildKeysetQuerySql(table, true))) {
+                first.setInt(1, pageSize);
+                try (ResultSet rows = first.executeQuery()) {
+                    if (checkPage(rows, targetConn, columns, result) < pageSize) {
+                        return;
                     }
                 }
             }
+            try (PreparedStatement page = sourceConn.prepareStatement(sourceDialect.buildKeysetQuerySql(table, false))) {
+                page.setInt(2, pageSize);
+                int read;
+                do {
+                    page.setBigDecimal(1, lastKey);
+                    try (ResultSet rows = page.executeQuery()) {
+                        read = checkPage(rows, targetConn, columns, result);
+                    }
+                } while (read == pageSize);
+            }
+        }
+
+        private int checkPage(ResultSet rows, Connection targetConn, List<ColumnMetadata> columns,
+                              CheckResult result) throws SQLException {
+            int read = 0;
+            while (rows.next()) {
+                BigDecimal current = rows.getBigDecimal(key);
+                if (current == null || (lastKey != null && current.compareTo(lastKey) <= 0)) {
+                    throw new SQLException("核对源表 " + table.getFullSourceName()
+                            + " 时主键 " + key + " 为空或未严格递增，停止本表修复");
+                }
+                while (hasTarget && current.compareTo(target.getBigDecimal(key)) > 0) {
+                    log.warn("源数据缺失记录: {} PK={}", table.getFullSourceName(), target.getObject(key));
+                    hasTarget = target.next();
+                }
+                boolean matches = hasTarget && current.compareTo(target.getBigDecimal(key)) == 0;
+                checkSourceRow(targetConn, table, rows, matches ? target : null, columns, result);
+                if (matches) {
+                    hasTarget = target.next();
+                }
+                lastKey = current;
+                read++;
+            }
+            return read;
         }
     }
 
@@ -317,7 +416,8 @@ public class DataCheckService {
             String targetBits = switch (bits) {
                 case "t", "true" -> "1";
                 case "f", "false" -> "0";
-                default -> bits;
+                default -> bits.startsWith("0x") || bits.startsWith("0X")
+                        ? new BigInteger(bits.substring(2), 16).toString(2) : bits;
             };
             return sourceBits.replaceFirst("^0+(?!$)", "").equals(targetBits.replaceFirst("^0+(?!$)", ""));
         }
